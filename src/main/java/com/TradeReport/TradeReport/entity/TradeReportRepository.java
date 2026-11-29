@@ -144,10 +144,16 @@ public interface TradeReportRepository extends
    }
 
    // "r" is the alias in findMatching. lastChange is the update time, or the create time if never updated.
+   // firm and tradeRefId sort ignoring case: Postgres would otherwise put every lowercase name after every
+   // uppercase one, so "firm6" would come after "TEST".
    private static Sort sortFor(ReportSortColumn column, Sort.Direction direction) {
       Sort primary;
       if (column == ReportSortColumn.lastChange) {
          primary = JpaSort.unsafe(direction, "coalesce(r.updatedOn, r.createdOn)");
+      } else if (column == ReportSortColumn.firm) {
+         primary = JpaSort.unsafe(direction, "lower(r.firm)");
+      } else if (column == ReportSortColumn.tradeRefId) {
+         primary = JpaSort.unsafe(direction, "lower(r.tradeRefId)");
       } else {
          primary = Sort.by(direction, column.name());
       }

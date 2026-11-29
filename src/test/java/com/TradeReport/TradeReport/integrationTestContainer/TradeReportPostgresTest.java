@@ -89,6 +89,27 @@ class TradeReportPostgresTest {
     }
 
     @Test
+    void firmAndTradeRefSortsIgnoreCaseInBothDirections() {
+        String tag = "sortcase" + UUID.randomUUID().toString().substring(0, 8);
+        // Raw character order would put "Banana" before "apple" and "cherry" ("B" is a lower code than "a").
+        reportRepository.saveAndFlush(new TradeReport(BigDecimal.ONE, tag + "-apple", "ref-b"));
+        reportRepository.saveAndFlush(new TradeReport(BigDecimal.ONE, tag + "-Banana", "Ref-C"));
+        reportRepository.saveAndFlush(new TradeReport(BigDecimal.ONE, tag + "-cherry", "REF-a"));
+
+        List<String> firmsAscending = service.searchReports(0, 10, ReportSortColumn.firm, Sort.Direction.ASC, tag, "", null)
+                .content().stream().map(TradeReport::getFirm).toList();
+        assertEquals(List.of(tag + "-apple", tag + "-Banana", tag + "-cherry"), firmsAscending);
+
+        List<String> firmsDescending = service.searchReports(0, 10, ReportSortColumn.firm, Sort.Direction.DESC, tag, "", null)
+                .content().stream().map(TradeReport::getFirm).toList();
+        assertEquals(List.of(tag + "-cherry", tag + "-Banana", tag + "-apple"), firmsDescending);
+
+        List<String> refsAscending = service.searchReports(0, 10, ReportSortColumn.tradeRefId, Sort.Direction.ASC, tag, "", null)
+                .content().stream().map(TradeReport::getTradeRefId).toList();
+        assertEquals(List.of("REF-a", "ref-b", "Ref-C"), refsAscending);
+    }
+
+    @Test
     void sameTradeRefIsAllowedForDifferentFirms() {
         reportRepository.saveAndFlush(new TradeReport(new BigDecimal("10.00"), firm(), "REF-SHARED"));
         reportRepository.saveAndFlush(new TradeReport(new BigDecimal("10.00"), firm(), "REF-SHARED"));
