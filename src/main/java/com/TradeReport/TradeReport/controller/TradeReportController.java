@@ -71,12 +71,6 @@ public class TradeReportController {
         return ResponseEntity.ok(audits);
     }
 
-    @GetMapping("/getReportRequestMapping")
-    public ResponseEntity<TradeReport> getReportRequestMapping(@RequestParam Long id){
-        TradeReport tradeReport = tradeReportService.getReport(id);
-        return ResponseEntity.ok(tradeReport);
-    }
-
     @PostMapping("/createNewReport")
     public CreateNewReportResponse createNewReport(@Validated @RequestBody CreateNewReport req){
         return tradeReportService.createNewReport(req);

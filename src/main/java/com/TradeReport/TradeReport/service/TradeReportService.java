@@ -24,9 +24,7 @@ import com.TradeReport.TradeReport.exception.UpdateFailDuplicateAmountExistAlrea
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.data.domain.Page;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
-import org.springframework.data.jpa.domain.JpaSort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,6 +32,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
@@ -54,13 +53,35 @@ public class TradeReportService {
     OutboxEventRepository outboxEventRepository;
 
     /*
-        The change and its outbox row commit together;
-        the relay publishes the event and the Kafka consumer writes the audit (idempotent feature).
+        Report and its outbox row commit together;
+        the relay publishes at least once delivery
+        the event and the
+        Kafka consumer writes the audit decoupling by event_id (idempotent feature).
      */
     @Transactional
     public CreateNewReportResponse createNewReport(CreateNewReport report){
-        // STRICT CREATE: an existing (firm, tradeRefId) is refused with 409, never returned or changed.
-        // This early check gives a clear error; the unique constraint still decides a race.
+    /*
+        DESIGN CHOICE: STRICT CREATE
+            - An existing (firm, tradeRefId) is refused with a 409. It is never returned or changed.
+            - A failure inside this transaction rolls back the report and its outbox row together.
+
+        TRADE-OFF: NO BUILT-IN RETRIES (FAIL FAST)
+            Pros:
+                - From a regulator's view, the user must always know which reports were created.
+                  If the backend retried silently, a user who got a 500 and left the client could
+                  have a report created behind their back.
+                - The client sees a failure as soon as it happens.
+            Cons:
+                - failures reach the user, who must retry by hand.
+
+        RESOLUTION:
+            The client retries, and either the report is created or it gets a 409 saying
+            it already exists, then reads the report to see what happened.
+
+        CONCURRENCY: The early check gives a clear error. The unique constraint on (firm, tradeRefId)
+            still decides a race, and the loser also gets a 409.
+    */
+
         if(tradeReportRepository.existsByTradeRefIdAndFirm(report.tradeRefId(), report.firm())){
             throw new ReportAlreadyExistsException(report.firm(), report.tradeRefId());
         }
@@ -78,38 +99,75 @@ public class TradeReportService {
 
     //DESIGN DECISION: ATOMIC BULK UPLOAD SUCCEED OR FAIL TOGETHER
     @Transactional
-    public List<CreateNewReportResponse> createNewReportBulk(List<CreateNewReport> reports){
-       //FAIL FAST DESIGN: CHECK THAT USER REQUEST HAS UNIQUE TRADE REF ID AND FIRM FROM REQUEST
+    public List<CreateNewReportResponse> createNewReportBulk(List<CreateNewReport> requests){
+        rejectDuplicatesWithinRequest(requests);
+        List<TradeReport> saved = saveInKeyOrder(requests);   // comes back in request order
+        saveOutboxEvents(saved, requests);
+        return toResponses(saved);
+    }
+
+    //FAIL FAST DESIGN: CHECK THAT USER REQUEST HAS UNIQUE TRADE REF ID AND FIRM FOR EACH REPORT
+    private void rejectDuplicatesWithinRequest(List<CreateNewReport> requests) {
         HashSet<CreateNewReport.UniqueKey> seenKeys = new HashSet<>();
-    
-        for(CreateNewReport report: reports){
-            if (!seenKeys.add(report.uniqueKey())) {
-                throw new DuplicateTradeRefException(report.firm(), report.tradeRefId());
+
+        for (CreateNewReport request : requests) {
+            if (!seenKeys.add(request.uniqueKey())) {
+                throw new DuplicateTradeRefException(request.firm(), request.tradeRefId());
             }
         }
+    }
 
-        List<TradeReport> reportList = new ArrayList<>();
+    /*
+        DEADLOCK PREVENTION: insert in a fixed key order (firm, then tradeRefId), not in request order.
+        Each insert locks its key in the unique index until the transaction ends. Two overlapping batches
+        that insert the same keys in opposite order would each wait for a key the other holds, and Postgres
+        would abort one with "deadlock detected" (a 500). If every batch locks in the same order, the second
+        batch just waits for the first to finish and then fails cleanly on the unique index (a 409).
+        The returned list is put back in REQUEST order, so results and outbox events still line up with the request.
+     */
+    private List<TradeReport> saveInKeyOrder(List<CreateNewReport> requests) {
+        Comparator<Integer> byKey = Comparator
+                .comparing((Integer position) -> requests.get(position).firm())
+                .thenComparing(position -> requests.get(position).tradeRefId());
 
-        for(CreateNewReport report: reports) {
-            reportList.add(new TradeReport(report.amount(), report.firm(), report.tradeRefId()));
+        List<Integer> insertOrder = new ArrayList<>();
+        for (int position = 0; position < requests.size(); position++) {
+            insertOrder.add(position);
+        }
+        insertOrder.sort(byKey);
+
+        List<TradeReport> toSave = new ArrayList<>();
+        for (int position : insertOrder) {
+            CreateNewReport request = requests.get(position);
+            toSave.add(new TradeReport(request.amount(), request.firm(), request.tradeRefId()));
         }
 
-        List<TradeReport> savedTradeReports = tradeReportRepository.saveAllAndFlush(reportList);
+        List<TradeReport> savedInKeyOrder = tradeReportRepository.saveAllAndFlush(toSave);
 
-        List<OutboxEvent> outboxEvents = new ArrayList<>(savedTradeReports.size());
-        for (int i = 0; i < savedTradeReports.size(); i++) {
+        // saved report k belongs to request item insertOrder.get(k): put them back in request order
+        TradeReport[] inRequestOrder = new TradeReport[requests.size()];
+        for (int k = 0; k < savedInKeyOrder.size(); k++) {
+            inRequestOrder[insertOrder.get(k)] = savedInKeyOrder.get(k);
+        }
+        return List.of(inRequestOrder);
+    }
+
+    private void saveOutboxEvents(List<TradeReport> saved, List<CreateNewReport> requests) {
+        List<OutboxEvent> outboxEvents = new ArrayList<>(saved.size());
+        for (int i = 0; i < saved.size(); i++) {
             outboxEvents.add(new OutboxEvent(
-                    TradeReportEvent.of(savedTradeReports.get(i), TradeReportStatus.OPEN, reports.get(i).user())
-            ));
+                    TradeReportEvent.of(saved.get(i), TradeReportStatus.OPEN, requests.get(i).user())));
         }
         outboxEventRepository.saveAllAndFlush(outboxEvents);
+    }
 
-        List<CreateNewReportResponse> savedReportResponses = new ArrayList<>();
-        for(TradeReport savedReport: savedTradeReports){
-            savedReportResponses.add(new CreateNewReportResponse(savedReport.getId(),savedReport.getAmount(), savedReport.getFirm(), savedReport.getTradeRefId(),savedReport.getCreatedOn(),
-                savedReport.getTradeReportStatus() ));
+    private List<CreateNewReportResponse> toResponses(List<TradeReport> saved) {
+        List<CreateNewReportResponse> responses = new ArrayList<>();
+        for (TradeReport report : saved) {
+            responses.add(new CreateNewReportResponse(report.getId(), report.getAmount(), report.getFirm(),
+                    report.getTradeRefId(), report.getCreatedOn(), report.getTradeReportStatus()));
         }
-        return savedReportResponses;
+        return responses;
     }
 
 
@@ -145,21 +203,17 @@ public class TradeReportService {
     }
 
     /**
-     * One page of reports. firm and tradeRef match anywhere in the text, ignoring case; status is optional.
-     * The page size is kept between 1 and MAX_LIST_SIZE, so one call cannot return the whole table.
-     * Ties are broken by id so a page never repeats or skips a row when many rows share a value.
+     * One page of reports. The policy lives here: the page size is kept between 1 and MAX_LIST_SIZE, so one call
+     * cannot return the whole table, and page numbers start at 0. How the search itself is built (patterns, sort)
+     * is the repository's job.
      */
     public ReportPage searchReports(int page, int size, ReportSortColumn sortBy, Sort.Direction direction,
                                     String firm, String tradeRef, TradeReportStatus status) {
         int pageSize = Math.max(1, Math.min(size, MAX_LIST_SIZE));
-        Sort sort = (sortBy == ReportSortColumn.lastChange
-                ? JpaSort.unsafe(direction, "coalesce(r.updatedOn, r.createdOn)")
-                : Sort.by(direction, sortBy.name()))
-                .and(Sort.by(direction, "id"));
+        int pageNumber = Math.max(0, page);
 
         Page<TradeReport> found = tradeReportRepository.search(
-                likePattern(firm), likePattern(tradeRef), statusesFor(status),
-                PageRequest.of(Math.max(0, page), pageSize, sort));
+                firm, tradeRef, status, sortBy, direction, pageNumber, pageSize);
 
         return new ReportPage(found.getContent(), found.getNumber(), found.getSize(),
                 found.getTotalElements(), found.getTotalPages());
@@ -167,30 +221,16 @@ public class TradeReportService {
 
     /** Count per status (every status is present, zero when none) and the biggest firms, over all matching reports. */
     public ReportSummary summarize(String firm, String tradeRef, TradeReportStatus status) {
-        String firmPattern = likePattern(firm);
-        String tradeRefPattern = likePattern(tradeRef);
-
         Map<TradeReportStatus, Long> counts = new EnumMap<>(TradeReportStatus.class);
         for (TradeReportStatus s : TradeReportStatus.values()) {
             counts.put(s, 0L);
         }
-        for (StatusCount row : tradeReportRepository.countByStatus(firmPattern, tradeRefPattern)) {
+        for (StatusCount row : tradeReportRepository.countByStatus(firm, tradeRef)) {
             counts.put(row.status(), row.count());
         }
 
-        List<FirmTotal> firms = tradeReportRepository.topFirmTotals(
-                firmPattern, tradeRefPattern, statusesFor(status), PageRequest.of(0, TOP_FIRMS));
+        List<FirmTotal> firms = tradeReportRepository.topFirmTotals(firm, tradeRef, status, TOP_FIRMS);
         return new ReportSummary(counts, firms);
-    }
-
-    // "%text%" in lower case, with LIKE wildcards in the text made literal (escape character '!').
-    private static String likePattern(String text) {
-        String clean = text == null ? "" : text.trim().toLowerCase();
-        return "%" + clean.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
-    }
-
-    private static List<TradeReportStatus> statusesFor(TradeReportStatus status) {
-        return status == null ? List.of(TradeReportStatus.values()) : List.of(status);
     }
 
     /*

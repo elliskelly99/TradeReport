@@ -23,7 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * One place that turns exceptions into HTTP responses, using RFC 7807 ProblemDetail bodies.
+ * One place that turns exceptions into HTTP responses,
  *
  * Extends ResponseEntityExceptionHandler so Spring's own web errors (wrong HTTP method,
  * malformed JSON, missing parameter, ...) get the right 4xx status. We add the domain cases

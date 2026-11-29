@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="docs/images/logo-banner.png" alt="EAK | Trade Report" width="380">
+</p>
+
+<p align="center">
   <img src="docs/images/dashboard.png" alt="TradeReport dashboard" width="900">
 </p>
 
@@ -76,7 +80,6 @@ Then open the dashboard at **http://localhost:4200** (see the `TradeReportClient
 ## Built with
 
 Spring Boot, Java 21, PostgreSQL, Kafka, Flyway, Testcontainers, Angular, Docker.
-Pull requests were reviewed by CodeRabbit, and each finding was checked against the code before acting on it.
 
 <br>
 
@@ -119,11 +122,74 @@ PUT  /updateReport    ─┤   one DB transaction
 | DLT | Messages that keep failing (or can't be deserialized) are parked on `trade-report-events.DLT` instead of blocking a partition. |
 | DB trigger | `UPDATE` and `DELETE` on `trade_reports_audits` are rejected, so audits are immutable. |
 
+### Why Kafka for the audit?
+At this size, a simpler design would work: insert the audit row in the same database transaction as the change.
+It is always consistent, has no lag, and needs no relay, broker or dead-letter topic. Kafka was chosen on
+purpose, and the cost is stated below.
+
+| | Audit in the same transaction | Outbox and Kafka (this project) |
+|---|---|---|
+| Consistency | Immediate, always matches | Eventual, about a second behind |
+| Moving parts | None extra | Outbox table, relay, Kafka, consumer, dead-letter topic |
+| Request speed | Includes the audit insert | The request does not wait for the audit |
+| Other systems react to changes | No | Yes, any consumer can read the same events |
+| Scaling the audit writes | Scales with the service | Consumers scale on their own, up to the partition count |
+| Replay | No | Yes, the event log can rebuild an audit table or feed a new system |
+
+**Why it is here**
+- **The goal was an event-driven design** with a consumer that scales horizontally. The alternative is recorded in
+  [ADR 0001](docs/adr/0001-transactional-outbox-for-trade-report-events.md).
+- **More consumers can be added later** (regulatory reporting, notifications, a log sink) without changing the service.
+- **It shows the patterns that make this reliable:** a transactional outbox, at-least-once delivery, an idempotent
+  consumer and per-report ordering.
+
+**What comes from where**
+
+| Benefit | Comes from |
+|---|---|
+| A change and its event commit together, so a change is never lost | The **outbox** |
+| The create does not wait for the audit | Making the audit **asynchronous** |
+| Several consumers react to the same events, with replay and independent scaling | **Kafka** |
+
+**Kafka is not here for speed.** A synchronous audit costs about one extra INSERT in the same transaction, roughly a
+millisecond, so "creates return quickly" would be true without Kafka too. For a requirement of almost no lag, Kafka
+makes one thing slightly worse: the audit row shows up about a second after the change (the relay polls every 500 ms,
+then the consumer writes it), where a synchronous audit would show up instantly.
+
+**What Kafka does buy**
+- **Availability.** If the audit store is slow or down, creates still succeed and the audits catch up later. With a
+  synchronous audit, an audit failure would fail the create.
+- **More consumers.** Reporting, notifications or a data feed can read the same events without touching this service.
+- **Replay.** The event log can rebuild an audit table or feed a new system.
+- **Independent scaling.** Consumers scale with the partition count, separately from the API.
+
+**What it costs:** eventual consistency and more infrastructure to run. For one service with a single consumer this is
+more than the problem needs, and a middle path is to write the audit in the same transaction and still publish events
+through the outbox for everyone else.
+
+### Design choice: creating a report is independent of writing its audit
+A create request saves the report and its outbox event in one transaction and returns. The audit row is written
+later, by a consumer, so the create never waits for it and never fails because of it.
+
+- **Create is strict.** A second create for the same firm and trade reference is refused with a 409. The guarantee
+  is "no duplicate reports", not "the same answer twice".
+- **Audit append is idempotent.** The unique `event_id` means a redelivered event adds no second row.
+- **No race between audit threads.** The Kafka key is the report id, so all events for one report go to one
+  partition and are handled in order by one thread. Different reports are audited in parallel.
+- **Still linked, not unrelated.** The event is saved in the same transaction as the report, so a committed
+  report always has an event waiting. If the consumer is down, creates keep working and the audits catch up
+  when it returns.
+
+Trade-off: the audit trails the create by about a second, and longer if the consumer is down. The alternative,
+writing the audit in the same transaction, is simpler and always consistent, but it gives up the event-driven
+design and the extra consumers that design allows (ADR 0001).
+
 ### Trade-offs to know
 - Audits are **eventually consistent**: a read right after a write may not show its audit yet.
 - Delivery is **at-least-once**; duplicates are absorbed by the unique `event_id`.
 - Events for one report can arrive slightly out of order if different instances relay them. Order audit history by `report_version`.
 - Parallelism is capped by partition count (12 by default): at most 12 consumer threads do work at once across all instances.
+- **Outbox table growth:** published `outbox_event` rows are kept (`published_at` is set, nothing deletes them), so a long-running deployment needs a periodic cleanup job. The relay's polling stays fast either way, because its index covers only unpublished rows.
 
 ## Prerequisites
 - Java 21+ (tested on 21)

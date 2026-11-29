@@ -9,25 +9,20 @@ import com.TradeReport.TradeReport.exception.DuplicateTradeRefException;
 import com.TradeReport.TradeReport.exception.ReportNotFoundException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.Page;
-import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 
 import java.math.BigDecimal;
-import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyCollection;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.times;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -72,38 +67,27 @@ public class TradeReportServiceUnitTest {
     }
 
     @Test
-    public void searchCapsThePageSizeAndBreaksTiesById(){
-        when(tradeReportRepository.search(anyString(), anyString(), anyCollection(), any(Pageable.class)))
+    public void searchKeepsThePageSizeAndPageNumberInRange(){
+        when(tradeReportRepository.search(any(), any(), any(), any(), any(), anyInt(), anyInt()))
                 .thenReturn(Page.empty());
 
-        tradeReportService.searchReports(0, 10_000, ReportSortColumn.amount, Sort.Direction.ASC, "", "", null); // too big: capped
-        tradeReportService.searchReports(0, 0, ReportSortColumn.id, Sort.Direction.DESC, "", "", null);         // too small: raised to 1
+        tradeReportService.searchReports(-3, 10_000, ReportSortColumn.amount, Sort.Direction.ASC, "", "", null); // too big, negative page
+        tradeReportService.searchReports(2, 0, ReportSortColumn.id, Sort.Direction.DESC, "", "", null);          // too small
 
-        ArgumentCaptor<Pageable> pages = ArgumentCaptor.forClass(Pageable.class);
-        verify(tradeReportRepository, times(2)).search(anyString(), anyString(), anyCollection(), pages.capture());
-
-        assertEquals(200, pages.getAllValues().get(0).getPageSize());
-        assertEquals(1, pages.getAllValues().get(1).getPageSize());
-        Sort first = pages.getAllValues().get(0).getSort();
-        assertEquals(Sort.Direction.ASC, first.getOrderFor("amount").getDirection());
-        assertEquals(Sort.Direction.ASC, first.getOrderFor("id").getDirection());
+        verify(tradeReportRepository).search("", "", null, ReportSortColumn.amount, Sort.Direction.ASC, 0, 200);
+        verify(tradeReportRepository).search("", "", null, ReportSortColumn.id, Sort.Direction.DESC, 2, 1);
     }
 
     @Test
-    public void searchTextIsLowerCasedAndWildcardsAreEscaped(){
-        when(tradeReportRepository.search(anyString(), anyString(), anyCollection(), any(Pageable.class)))
+    public void searchPassesTheUsersTextAndStatusStraightToTheRepository(){
+        when(tradeReportRepository.search(any(), any(), any(), any(), any(), anyInt(), anyInt()))
                 .thenReturn(Page.empty());
 
-        tradeReportService.searchReports(0, 50, ReportSortColumn.id, Sort.Direction.DESC, " Ac_me% ", "", TradeReportStatus.OPEN);
+        tradeReportService.searchReports(0, 50, ReportSortColumn.firm, Sort.Direction.DESC, " Ac_me% ", "ref", TradeReportStatus.OPEN);
 
-        ArgumentCaptor<String> firm = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> tradeRef = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<Collection<TradeReportStatus>> statuses = ArgumentCaptor.forClass(Collection.class);
-        verify(tradeReportRepository).search(firm.capture(), tradeRef.capture(), statuses.capture(), any(Pageable.class));
-
-        assertEquals("%ac!_me!%%", firm.getValue());
-        assertEquals("%%", tradeRef.getValue());
-        assertEquals(List.of(TradeReportStatus.OPEN), List.copyOf(statuses.getValue()));
+        // The service does not touch the text: patterns and escaping are the repository's job.
+        verify(tradeReportRepository).search(" Ac_me% ", "ref", TradeReportStatus.OPEN,
+                ReportSortColumn.firm, Sort.Direction.DESC, 0, 50);
     }
 
     @Test

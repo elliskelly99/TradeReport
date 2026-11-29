@@ -27,7 +27,7 @@ Each rule is a plain sentence so it can become a test name.
 | 4 | `firm` and `tradeRefId` never change after creation. A wrong value is fixed by cancelling and re-reporting. | Yes. Neither field has a setter, both columns are `updatable = false`, and the update request (`UpdateAmount`) has no `firm`. |
 | 5 | An update may change the amount and the status. | Yes. |
 | 6 | Every change produces an audit row, and audit rows are immutable. | Yes. Outbox, consumer and trigger (ADR 0001). |
-| 7 | A bulk create is all-or-nothing. A repeated key inside one request is a 400. A key that already exists makes the whole request a 409. | Yes. |
+| 7 | A bulk create is all-or-nothing. A repeated key inside one request is a 400. A key that already exists makes the whole request a 409. Rows are inserted in key order, so two overlapping batches can never deadlock; results come back in request order. | Yes. Covered by `TradeReportBulkConcurrencyTest`. |
 | 8 | An update must send the `version` the client last saw. A stale version is a 409 ("Concurrent update"). Updating to the amount the report already has is a 409. Nothing is overwritten silently. | Yes. |
 
 ## Decisions and reasoning
