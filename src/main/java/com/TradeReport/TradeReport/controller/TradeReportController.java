@@ -83,6 +83,7 @@ public class TradeReportController {
         return ResponseEntity.ok(updatedTradeReport);
     }
 
+    //TODO: CURRENTLY NOT ATOMIC USE BULK CREATE LOGIC
     @PutMapping("/updateReportBulk")
     public ResponseEntity<List<UpdateResponse>> updateReportsBulk(@RequestBody List<@Valid UpdateAmount> reqs){
 

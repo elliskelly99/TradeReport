@@ -34,6 +34,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +58,7 @@ public class TradeReportService {
         the relay publishes at least once delivery
         the event and the
         Kafka consumer writes the audit decoupling by event_id (idempotent feature).
+
      */
     @Transactional
     public CreateNewReportResponse createNewReport(CreateNewReport report){
@@ -80,6 +82,7 @@ public class TradeReportService {
 
         CONCURRENCY: The early check gives a clear error. The unique constraint on (firm, tradeRefId)
             still decides a race, and the loser also gets a 409.
+
     */
 
         if(tradeReportRepository.existsByTradeRefIdAndFirm(report.tradeRefId(), report.firm())){
@@ -126,32 +129,32 @@ public class TradeReportService {
         The returned list is put back in REQUEST order, so results and outbox events still line up with the request.
      */
     private List<TradeReport> saveInKeyOrder(List<CreateNewReport> requests) {
-        Comparator<Integer> byKey = Comparator
-                .comparing((Integer position) -> requests.get(position).firm())
-                .thenComparing(position -> requests.get(position).tradeRefId());
+        // 1. Sort a COPY of the requests by firm, then trade reference.
+        List<CreateNewReport> inKeyOrder = new ArrayList<>(requests);
+        inKeyOrder.sort(Comparator.comparing(CreateNewReport::firm)//get request firm
+                                  .thenComparing(CreateNewReport::tradeRefId));//get requests tradeRefId
 
-        List<Integer> insertOrder = new ArrayList<>();
-        for (int position = 0; position < requests.size(); position++) {
-            insertOrder.add(position);
-        }
-        insertOrder.sort(byKey);
-
+        // 2. Save them in that order.
         List<TradeReport> toSave = new ArrayList<>();
-        for (int position : insertOrder) {
-            CreateNewReport request = requests.get(position);
+        for (CreateNewReport request : inKeyOrder) {
             toSave.add(new TradeReport(request.amount(), request.firm(), request.tradeRefId()));
         }
+        List<TradeReport> saved = tradeReportRepository.saveAllAndFlush(toSave);//SAFELY THROWS UNIQUE KEY CONSTRAINT INSTEAD OF DEADLOCKING
 
-        List<TradeReport> savedInKeyOrder = tradeReportRepository.saveAllAndFlush(toSave);
-
-        // saved report k belongs to request item insertOrder.get(k): put them back in request order
-        TradeReport[] inRequestOrder = new TradeReport[requests.size()];
-        for (int k = 0; k < savedInKeyOrder.size(); k++) {
-            inRequestOrder[insertOrder.get(k)] = savedInKeyOrder.get(k);
+        // 3. Remember each saved report by its key (a key appears once per request, checked earlier).
+        Map<CreateNewReport.UniqueKey, TradeReport> savedByKey = new HashMap<>();
+        for (TradeReport report : saved) {
+            savedByKey.put(new CreateNewReport.UniqueKey(report.getFirm(), report.getTradeRefId()), report);
         }
-        return List.of(inRequestOrder);
-    }
 
+        // 4. Hand them back in the ORIGINAL request order.
+        List<TradeReport> inRequestOrder = new ArrayList<>();
+        for (CreateNewReport request : requests) {
+            inRequestOrder.add(savedByKey.get(request.uniqueKey()));
+        }
+        return inRequestOrder;
+    }
+    //SAVED IN ORDER OF REQUEST MAPPED WITH THE USER OF THE REQUEST
     private void saveOutboxEvents(List<TradeReport> saved, List<CreateNewReport> requests) {
         List<OutboxEvent> outboxEvents = new ArrayList<>(saved.size());
         for (int i = 0; i < saved.size(); i++) {
@@ -240,10 +243,7 @@ public class TradeReportService {
   */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public UpdateResponse updateAmount(UpdateAmount updates){
-        /*
-            TODO: Check that update amount is different from the latest trade report version to ensure no duplicate
-            Thinking about what happens when two request attempt to update the ticket
-         */
+
 
             Long id = updates.reportId();
             BigDecimal amount = updates.amount();

@@ -20,6 +20,10 @@ import org.springframework.stereotype.Service;
  *
  * Idempotency: audit.event_id is UNIQUE. A redelivered message hits the constraint and is
  * acknowledged as a duplicate. The offset is only committed after this method returns.
+ *
+ * Version: each message is attached with a version to allow for the case of out of order events that the consumer processes
+ * when operating we are able to order by version to algin the data with the correct audit order
+ *
  */
 
 @Service

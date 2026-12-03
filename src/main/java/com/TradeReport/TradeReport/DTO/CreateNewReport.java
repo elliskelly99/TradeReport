@@ -13,6 +13,6 @@ public record CreateNewReport(@NotNull @Positive BigDecimal amount, @NotBlank St
 
     public UniqueKey uniqueKey(){
         return new UniqueKey(firm, tradeRefId);
-    }
+    }//unique hash code generated when an operation hashes the key using firm and tradeRefId as a unique record(Key)
 
 }
